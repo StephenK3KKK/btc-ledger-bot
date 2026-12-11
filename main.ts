@@ -1,15 +1,16 @@
-// BTC Ledger bot: chop-filtered trend following with a small probe trade.
+// BTC Ledger bot v2: stricter chop-filtered trend following + partial
+// take-profit + the same eligibility probe as v1.
 //
-// Strategy (see STRATEGY.md for the full write-up):
-//  - Trend engine: per asset, buy 40% of total holdings when the 32-bar
-//    (8h) return exceeds +2% AND the move is large versus recent noise
-//    (|return| > 2 x median |1-bar move| x sqrt(32)); sell 100% when the
-//    32-bar return falls below -1% or the close drops 3% under the peak
-//    reached since entry (trailing stop).
-//  - Probe trade: at step 24, if nothing has traded yet, buy 20% of the
-//    asset with the best 24-bar return and exit on a 1.5% trailing stop or
-//    after 48 steps. This guarantees the entry is prize-eligible (the rules
-//    require at least one filled trade) even in a flat final window.
+// Changes vs v1 (see STRATEGY.md for the validation table):
+//  - Position size 40% -> 30% of total holdings per entry.
+//  - Enter threshold +2% -> +2.5% on the 32-bar return.
+//  - Chop filter 2x -> 2.5x median noise (fewer false entries in chop).
+//  - Entry needs the signal on 2 consecutive bars (confirmation).
+//  - Take-profit: once per position, when up 3% from entry, sell half the
+//    position (as % of equity, clamped to the 20-100 protocol range); the
+//    rest rides with the trailing stop.
+//  - Trailing stop stays 3%; probe trade unchanged (step 24, 20%, 1.5%
+//    trailing stop, 48-step max hold).
 //  - Fully causal and deterministic: decisions use only the lines seen so
 //    far (closes and step index). No wall clock, no randomness, no network.
 //
@@ -118,11 +119,15 @@ class Mirror {
 
 // --- strategy parameters (validated offline; see STRATEGY.md) ---
 const N = 32; // trend lookback, bars (8h)
-const ENTER = 0.02; // enter when the N-bar return exceeds +2%
+const ENTER = 0.025; // enter when the N-bar return exceeds +2.5%
 const EXIT = -0.01; // exit when the N-bar return falls below -1%
 const TRAIL = 0.03; // trailing stop: sell 3% under the peak since entry
-const PCT = 40; // position size, % of total holdings
+const PCT = 30; // position size, % of total holdings
 const CHOP_N = 32; // noise window for the chop filter
+const CHOP_MULT = 2.5; // enter only if |return| > 2.5 x median noise x sqrt(N)
+const CONFIRM = 1; // entry needs the signal on CONFIRM+1 consecutive bars
+const TAKE_PROFIT = 0.03; // once per position, sell part when up 3% from entry
+const TP_FRAC = 0.5; // fraction of the position the take-profit sells
 const PROBE_BY = 24; // step at which the probe trade may fire
 const PROBE_LOOK = 24; // probe lookback, bars (6h)
 const PROBE_PCT = 20; // probe size, % of total holdings
@@ -137,6 +142,8 @@ let probeFired = false;
 let probeAsset: string | null = null;
 let probePeak = 0n;
 let probeStep = -1;
+const confirmCount: Map<string, number> = new Map(ASSETS.map((a) => [a, 0]));
+const tpDone: Map<string, boolean> = new Map(ASSETS.map((a) => [a, false]));
 
 /** Decide one line. Returns the decision JSON string (with trailing newline). */
 function decide(cd: { asset: string; t: number; o: bigint; h: bigint; l: bigint; c: bigint }): string {
@@ -192,7 +199,20 @@ function decide(cd: { asset: string; t: number; o: bigint; h: bigint; l: bigint;
     // Chop-filtered trend engine.
     const closes = m.closes.get(cd.asset)!;
     const e = m.entry.get(cd.asset);
-    if (m.held(cd.asset) && e) {
+    const held = m.held(cd.asset);
+
+    // Take-profit, once per position: sell part when up TAKE_PROFIT from entry.
+    if (TAKE_PROFIT > 0 && held && e && !tpDone.get(cd.asset)) {
+      if (px >= Number(e.price) * (1 + TAKE_PROFIT)) {
+        const posVal = valueOf(m.qty.get(cd.asset)!, cd.c);
+        const eq = m.equity();
+        const frac = Number(posVal) / Number(eq);
+        const sellPct = Math.max(20, Math.min(100, Math.round(frac * 100 * TP_FRAC)));
+        d = { action: 'sell', pct: sellPct };
+        tpDone.set(cd.asset, true);
+      }
+    }
+    if (d === null && held && e) {
       if (px < Number(e.peak) * (1 - TRAIL)) d = { action: 'sell', pct: 100 };
     }
     if (d === null && closes.length > Math.max(N, CHOP_N)) {
@@ -203,10 +223,15 @@ function decide(cd: { asset: string; t: number; o: bigint; h: bigint; l: bigint;
       }
       moves.sort((a, b) => a - b);
       const med = moves[Math.floor(moves.length / 2)];
-      const trending = Math.abs(r) > 2 * med * Math.sqrt(N);
-      if (!m.held(cd.asset) && r > ENTER && trending) d = { action: 'buy', pct: PCT };
-      else if (m.held(cd.asset) && r < EXIT) d = { action: 'sell', pct: 100 };
+      const trending = Math.abs(r) > CHOP_MULT * med * Math.sqrt(N);
+      const signal = r > ENTER && trending;
+      const cc = confirmCount.get(cd.asset) ?? 0;
+      confirmCount.set(cd.asset, signal ? cc + 1 : 0);
+      const confirmed = (confirmCount.get(cd.asset) ?? 0) > CONFIRM;
+      if (!held && confirmed) d = { action: 'buy', pct: PCT };
+      else if (held && r < EXIT) d = { action: 'sell', pct: 100 };
     }
+    if (!held) tpDone.set(cd.asset, false);
   }
 
   if (d !== null) m.note(cd, d);
